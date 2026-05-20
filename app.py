@@ -1,5 +1,8 @@
+import base64
 import csv
 import hashlib
+import io
+import json
 import os
 import re
 import threading
@@ -10,6 +13,14 @@ from uuid import uuid4
 from flask import Flask, flash, redirect, render_template, request, send_from_directory, url_for
 from PIL import Image, ImageStat
 
+try:
+    from zai import ZhipuAiClient
+except ImportError:
+    ZhipuAiClient = None
+"""
+export ZHIPU_API_KEY="xxxxxxxxxxxxxxxxxxxx"
+export ZHIPU_VL_MODEL="glm-4.6v-flash"
+"""
 
 # ============================================================
 # 可修改配置
@@ -46,6 +57,20 @@ WRITE_LOCK = threading.Lock()
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("CLEAN_RANK_SECRET", "clean-rank-dev-secret")
+
+
+# ============================================================
+# 智谱 GLM 视觉模型配置
+# ============================================================
+
+ZHIPU_API_KEY = os.environ.get("ZHIPU_API_KEY", "").strip()
+
+# 默认使用轻量视觉模型。如果你的账号暂时不能用这个模型，可以改成 glm-4v-flash。
+ZHIPU_VL_MODEL = os.environ.get("ZHIPU_VL_MODEL", "glm-4.6v-flash").strip()
+
+ZHIPU_CLIENT = None
+if ZHIPU_API_KEY and ZhipuAiClient is not None:
+    ZHIPU_CLIENT = ZhipuAiClient(api_key=ZHIPU_API_KEY)
 
 
 # ============================================================
@@ -106,7 +131,7 @@ def make_record_id() -> str:
 
 
 # ============================================================
-# 评分逻辑
+# 评分逻辑：智谱 API 视觉评分 + 本地兜底
 # ============================================================
 
 def clamp(x: float, low: int = 0, high: int = 100) -> int:
@@ -123,14 +148,63 @@ def image_hash_bonus(image_path: Path) -> int:
     return int(digest[:2], 16) % 7
 
 
-def evaluate_image(image_path: Path) -> int:
+def image_to_base64_for_zhipu(image_path: Path, max_side: int = 960, quality: int = 85) -> str:
     """
-    轻量图像评分占位函数。
+    将本地图片压缩后转为 Base64。
+    这样可以降低请求体大小，也能减少视觉模型处理成本。
+    """
+    with Image.open(image_path) as img:
+        img = img.convert("RGB")
+        img.thumbnail((max_side, max_side))
 
-    它不是严格的神经网络模型，而是根据亮度、对比度、色彩稳定性、边缘复杂度做一个
-    可运行的整洁度估计。后续如果你有 YOLO / CLIP / CNN 模型，只需要替换这个函数即可。
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=quality, optimize=True)
 
-    返回：0-100 分
+    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+
+def extract_score_from_text(text: str) -> int | None:
+    """
+    从模型返回中解析 score。
+
+    理想返回：
+    {
+      "score": 83,
+      "reason": "桌面较整洁，但局部有少量杂物。"
+    }
+
+    如果模型没有严格返回 JSON，则用正则兜底解析。
+    """
+    if not text:
+        return None
+
+    text = text.strip()
+
+    try:
+        data = json.loads(text)
+        score = data.get("score")
+        if score is not None:
+            return clamp(float(score), 0, 100)
+    except Exception:
+        pass
+
+    match = re.search(r'"?score"?\s*[:：]\s*(\d+(?:\.\d+)?)', text)
+    if match:
+        return clamp(float(match.group(1)), 0, 100)
+
+    match = re.search(r'(\d{1,3})\s*分', text)
+    if match:
+        return clamp(float(match.group(1)), 0, 100)
+
+    return None
+
+
+def evaluate_image_local(image_path: Path) -> int:
+    """
+    本地兜底评分。
+
+    当智谱 API 未配置、网络异常、模型返回异常时使用，
+    防止用户提交后页面报错。
     """
     try:
         img = Image.open(image_path).convert("RGB")
@@ -143,7 +217,6 @@ def evaluate_image(image_path: Path) -> int:
         brightness = sum(mean_rgb) / 3.0
         contrast = sum(std_rgb) / 3.0
 
-        # 灰度图用于估计边缘复杂度
         gray = img.convert("L")
         w, h = gray.size
         pixels = gray.load()
@@ -161,7 +234,6 @@ def evaluate_image(image_path: Path) -> int:
 
         edge_complexity = edge_sum / max(count, 1)
 
-        # 越接近明亮、不过曝、边缘不过度复杂，分数越高
         brightness_score = 100 - abs(brightness - 178) * 0.48
         contrast_score = 100 - abs(contrast - 48) * 0.72
         clutter_score = 100 - edge_complexity * 1.15
@@ -177,8 +249,108 @@ def evaluate_image(image_path: Path) -> int:
         return clamp(raw, 45, 100)
 
     except Exception:
-        # 图片异常时给一个保底分，避免程序崩溃
         return 60
+
+
+CLEAN_SCORE_PROMPT = """
+你是一个“校园生活空间整洁度评估助手”。
+
+请只根据图片中的环境状态，对这张照片的整洁程度进行评分。图片可能是宿舍、桌面、教室座位、学习空间、走廊或其他校园生活场景。
+
+评分范围：0-100 分。
+
+评分维度：
+1. 可见杂物：桌面、地面、床铺、椅子、角落是否有明显杂物堆积。
+2. 物品归位：书本、衣物、外卖袋、纸箱、垃圾袋、生活用品是否摆放有序。
+3. 卫生状态：是否有垃圾、污渍、明显灰尘、凌乱包装物。
+4. 通行与使用：地面、桌面、座位是否还能正常使用，是否影响通行。
+5. 整体观感：空间是否清爽、干净、有秩序。
+
+评分参考：
+95-100：非常整洁，几乎没有明显杂物，空间清爽。
+88-94：比较整洁，只有少量可接受的生活痕迹。
+76-87：基本整洁，但有一些可见杂物或局部凌乱。
+60-75：有明显杂乱，需要整理，但还不算严重。
+45-59：比较乱，杂物较多，影响观感或使用。
+0-44：非常杂乱，垃圾、堆积物或卫生问题明显。
+
+评分要求：
+- 不要因为房间旧、光线差、装修简单而扣太多分。
+- 不要评价人物外貌、身份、年龄、性别。
+- 如果有人出镜，请忽略人物，只评价空间整洁度。
+- 如果图片不是生活空间，也要根据“画面是否整洁有序”给出保守评分。
+- 为了排行榜有区分度，不要所有图片都给 90 分以上。
+- 请尽量让分数有区分度，不要过度集中在 85-95。
+- 只返回 JSON，不要输出 Markdown，不要解释。
+
+返回格式必须是：
+{
+  "score": 83,
+  "reason": "一句简短原因"
+}
+"""
+
+
+def evaluate_image_with_zhipu(image_path: Path) -> int:
+    """
+    调用智谱视觉模型，根据图片生成整洁评分。
+    """
+    if ZHIPU_CLIENT is None:
+        raise RuntimeError(
+            "智谱客户端未初始化。请确认已安装 zai-sdk==0.2.2，并设置 ZHIPU_API_KEY。"
+        )
+
+    img_base64 = image_to_base64_for_zhipu(image_path)
+
+    response = ZHIPU_CLIENT.chat.completions.create(
+        model=ZHIPU_VL_MODEL,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": img_base64
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": CLEAN_SCORE_PROMPT
+                    }
+                ]
+            }
+        ],
+        temperature=0.1,
+        max_tokens=180,
+    )
+
+    content = str(response.choices[0].message.content).strip()
+    score = extract_score_from_text(content)
+
+    if score is None:
+        raise ValueError(f"无法从智谱返回中解析 score，原始返回：{content}")
+
+    return clamp(score, 0, 100)
+
+
+def evaluate_image(image_path: Path) -> int:
+    """
+    主评分入口。
+
+    优先调用智谱 GLM 视觉模型。
+    如果 API 未配置、调用失败或模型返回异常，则自动使用本地兜底评分。
+    """
+    try:
+        score = evaluate_image_with_zhipu(image_path)
+        print(f"[ZHIPU SCORE] {image_path.name}: {score}")
+        return score
+
+    except Exception as e:
+        print(f"[WARN] 智谱评分失败，使用本地兜底评分：{e}")
+        score = evaluate_image_local(image_path)
+        print(f"[LOCAL SCORE] {image_path.name}: {score}")
+        return score
 
 
 def level_title_comment(score: int) -> tuple[str, str, str]:
@@ -379,4 +551,12 @@ def uploaded_file(filename):
 
 if __name__ == "__main__":
     ensure_storage()
+
+    if ZhipuAiClient is None:
+        print("[WARN] 未安装 zai-sdk。请执行：pip install zai-sdk==0.2.2")
+
+    if not ZHIPU_API_KEY:
+        print("[WARN] 未设置 ZHIPU_API_KEY，将使用本地兜底评分。")
+
+    print(f"[INFO] ZHIPU_VL_MODEL = {ZHIPU_VL_MODEL}")
     app.run(host="0.0.0.0", port=7860, debug=True)
